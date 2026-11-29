@@ -47,7 +47,7 @@ def per_class_metrics(preds, targets, num_classes):
 
 def run_eval(model_path, npz_path, rr_mean, rr_std, device):
     model = CardioNet(num_classes=len(CLASSES)).to(device)
-    model.load_state_dict(torch.load(model_path, map_location=device))
+    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
     model.eval()
 
     dataset = BeatDataset(npz_path, rr_mean=rr_mean, rr_std=rr_std, augment=False)

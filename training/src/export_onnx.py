@@ -9,7 +9,7 @@ from model import CardioNet
 
 def export(model_path, output_path):
     model = CardioNet(num_classes=len(CLASSES))
-    model.load_state_dict(torch.load(model_path, map_location="cpu"))
+    model.load_state_dict(torch.load(model_path, map_location="cpu", weights_only=True))
     model.eval()
 
     dummy_beat = torch.randn(1, 1, 256)
