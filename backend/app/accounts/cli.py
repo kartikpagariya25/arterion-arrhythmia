@@ -3,22 +3,26 @@
 Create the first doctor, or any account:
     python -m app.accounts.cli create-user --email doc@example.com --name "Dr Doc" --role doctor
 
-Reset a forgotten password (there is no email-based reset):
+Reset a forgotten password (there is no email-based reset). Their other sessions are signed out:
     python -m app.accounts.cli set-password --email someone@example.com
+
+Read the audit log of sign-ins, password changes and doctor access to patient data:
+    python -m app.accounts.cli audit --limit 50
 """
 import argparse
 import getpass
 import sqlite3
 import sys
 
-from . import db, security
+from . import audit, db, security
 from .history import now_iso
 
 
 def _password(args) -> str:
-    password = args.password or getpass.getpass("Password (min 8 characters): ")
-    if len(password) < 8:
-        print("Password must be at least 8 characters.", file=sys.stderr)
+    password = args.password or getpass.getpass(f"Password (min {security.MIN_PASSWORD_LENGTH} characters): ")
+    problem = security.password_problem(password, args.email, getattr(args, "name", "") or "")
+    if problem:
+        print(problem, file=sys.stderr)
         raise SystemExit(2)
     return password
 
@@ -34,7 +38,15 @@ def main(argv=None) -> int:
     s = sub.add_parser("set-password", help="set a new password for an existing account")
     s.add_argument("--email", required=True)
     s.add_argument("--password", help="omit to be prompted")
+    a = sub.add_parser("audit", help="show recent security events")
+    a.add_argument("--limit", type=int, default=50)
     args = p.parse_args(argv)
+
+    if args.cmd == "audit":
+        db.init_db()
+        for row in audit.recent(args.limit):
+            print(f"{row['ts']}  {row['action']:<22} actor={row['actor_id'] or '-':<5} target={row['target'] or '-'}  ip={row['ip'] or '-'}")
+        return 0
 
     try:
         password = _password(args)
@@ -53,6 +65,7 @@ def main(argv=None) -> int:
         except sqlite3.IntegrityError:
             print("An account with that email already exists.", file=sys.stderr)
             return 1
+        audit.record("admin_user_created", target=f"{args.role}:{email}", ip="cli")
         print(f"Created {args.role} account for {email}.")
         return 0
 
@@ -62,6 +75,7 @@ def main(argv=None) -> int:
         print("No account with that email.", file=sys.stderr)
         return 1
     security.clear_failures(email)
+    audit.record("admin_password_set", target=email, ip="cli")
     print(f"Password updated for {email}.")
     return 0
 

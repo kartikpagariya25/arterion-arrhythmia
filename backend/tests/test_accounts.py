@@ -109,7 +109,7 @@ def test_change_password():
     bad = client.post("/auth/password", headers=auth(t), json={"old_password": "wrong-wrong", "new_password": "a brand new pass"})
     assert bad.status_code == 400
     ok = client.post("/auth/password", headers=auth(t), json={"old_password": PW, "new_password": "a brand new pass"})
-    assert ok.status_code == 204
+    assert ok.status_code == 200 and ok.json()["access_token"]
     assert client.post("/auth/login", json={"email": "pat@example.com", "password": "a brand new pass"}).status_code == 200
     assert client.post("/auth/login", json={"email": "pat@example.com", "password": PW}).status_code == 401
 

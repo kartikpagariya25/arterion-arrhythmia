@@ -33,6 +33,14 @@ CREATE TABLE IF NOT EXISTS uploads (
     user_id INTEGER,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    actor_id INTEGER,
+    action TEXT NOT NULL,
+    target TEXT,
+    ip TEXT
+);
 """
 
 
@@ -61,7 +69,11 @@ def connect():
 
 def init_db() -> None:
     path = database_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     with connect() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+    try:  # the database holds password hashes and health data: owner only
+        os.chmod(path, 0o600)
+    except OSError:
+        pass

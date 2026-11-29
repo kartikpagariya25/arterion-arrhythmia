@@ -11,19 +11,29 @@ os.environ["DATABASE_PATH"] = os.path.join(_data, "test.db")
 os.environ["JWT_SECRET"] = "test-secret-test-secret-test-secret"
 os.environ["DOCTOR_INVITE_CODE"] = "invite-123"
 os.environ.pop("REQUIRE_AUTH", None)
+os.environ["RATE_LIMIT_DISABLED"] = "1"  # the rate-limit tests switch it back on
+os.environ.pop("TRUST_PROXY", None)
+os.environ.pop("ALLOW_REMOTE_URLS", None)
+os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", str(64 * 1024 * 1024))  # read when cv2 is imported, so set before any test module does
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 @pytest.fixture(autouse=True)
 def clean_db():
     """Start every test with empty accounts tables."""
+    from app import ratelimit
     from app.accounts import db, security
 
     db.init_db()
-    with sqlite3.connect(os.environ["DATABASE_PATH"]) as c:
-        for table in ("analyses", "uploads", "users"):
-            c.execute(f"DELETE FROM {table}")
+    conn = sqlite3.connect(os.environ["DATABASE_PATH"])
+    try:
+        with conn:
+            for table in ("analyses", "uploads", "users", "audit_log"):
+                conn.execute(f"DELETE FROM {table}")
+    finally:
+        conn.close()  # `with conn` only commits; an open connection left behind would outlive the test
     security.reset_login_failures()
+    ratelimit.reset()
     yield
 
 @pytest.fixture

@@ -86,3 +86,19 @@ def record_analysis(user: Optional[dict], task: str, file_refs: Union[str, Itera
     except Exception:
         log.exception("could not save analysis to history")
         return None
+
+
+def forget_user_uploads(user_id: int, upload_dir: str) -> int:
+    """Delete the files a user uploaded, and the record of their names. Returns how many files were removed."""
+    removed = 0
+    with db.connect() as conn:
+        names = [r["name"] for r in conn.execute("SELECT name FROM uploads WHERE user_id = ?", (user_id,)).fetchall()]
+        conn.execute("DELETE FROM uploads WHERE user_id = ?", (user_id,))
+    for name in names:
+        path = os.path.join(upload_dir, os.path.basename(name))
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+    return removed

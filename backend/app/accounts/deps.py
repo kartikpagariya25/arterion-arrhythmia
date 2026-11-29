@@ -19,8 +19,24 @@ def _bearer(request: Request) -> Optional[str]:
 
 def _load_user(user_id: int):
     with db.connect() as conn:
-        row = conn.execute("SELECT id, email, name, role, created_at FROM users WHERE id = ?", (user_id,)).fetchone()
-    return dict(row) if row else None
+        row = conn.execute("SELECT id, email, name, role, created_at, password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not row:
+        return None
+    user = dict(row)
+    user["pwf"] = security.password_fingerprint(user.pop("password_hash"))
+    return user
+
+
+def _user_for(token: str) -> Optional[dict]:
+    """The account a token belongs to, or None. A token stops working when the account is deleted or its password
+    changes, and tokens issued without a password fingerprint are never accepted."""
+    claims = security.decode_claims(token)
+    if claims is None or not claims["pwf"]:
+        return None
+    user = _load_user(claims["id"])
+    if user is None or user["pwf"] != claims["pwf"]:
+        return None
+    return user
 
 
 def optional_user(request: Request) -> Optional[dict]:
@@ -30,8 +46,7 @@ def optional_user(request: Request) -> Optional[dict]:
         if os.environ.get("REQUIRE_AUTH", "").lower() in ("1", "true", "yes"):
             raise _unauthorized()
         return None
-    user_id = security.decode_token(token)
-    user = _load_user(user_id) if user_id is not None else None
+    user = _user_for(token)
     if user is None:
         raise _unauthorized("Your session has expired. Please sign in again.")
     return user
@@ -41,8 +56,7 @@ def current_user(request: Request) -> dict:
     token = _bearer(request)
     if token is None:
         raise _unauthorized()
-    user_id = security.decode_token(token)
-    user = _load_user(user_id) if user_id is not None else None
+    user = _user_for(token)
     if user is None:
         raise _unauthorized("Your session has expired. Please sign in again.")
     return user

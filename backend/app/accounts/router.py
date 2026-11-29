@@ -6,12 +6,13 @@ import re
 import sqlite3
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, Field, field_validator
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from . import db, exports, security
+from .. import ratelimit
+from . import audit, db, exports, security
 from .deps import current_user, require_doctor
-from .history import now_iso
+from .history import forget_user_uploads, now_iso
 
 router = APIRouter(tags=["accounts"])
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -21,7 +22,7 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 class RegisterRequest(BaseModel):
     email: str
-    password: str = Field(min_length=8, max_length=128)
+    password: str = Field(max_length=128)
     name: str = Field(min_length=1, max_length=80)
     role: Literal["patient", "doctor"] = "patient"
     invite_code: Optional[str] = Field(default=None, max_length=200)
@@ -42,6 +43,13 @@ class RegisterRequest(BaseModel):
             raise ValueError("Enter your name.")
         return v
 
+    @model_validator(mode="after")
+    def _password_policy(self):
+        problem = security.password_problem(self.password, self.email, self.name)
+        if problem:
+            raise ValueError(problem)
+        return self
+
 
 class LoginRequest(BaseModel):
     email: str
@@ -50,7 +58,7 @@ class LoginRequest(BaseModel):
 
 class PasswordChange(BaseModel):
     old_password: str = Field(max_length=128)
-    new_password: str = Field(min_length=8, max_length=128)
+    new_password: str = Field(max_length=128)
 
 
 class ReviewRequest(BaseModel):
@@ -71,8 +79,13 @@ def _public(user: dict) -> dict:
     return {k: user[k] for k in ("id", "email", "name", "role", "created_at")}
 
 
-def _token_response(user: dict) -> dict:
-    return {"access_token": security.create_token(user["id"]), "token_type": "bearer", "user": _public(user)}
+def _token_response(user: dict, password_hash: str) -> dict:
+    token = security.create_token(user["id"], pwf=security.password_fingerprint(password_hash))
+    return {"access_token": token, "token_type": "bearer", "user": _public(user)}  # nosec B105 - token type, not a password
+
+
+def _ip(request: Request) -> str:
+    return ratelimit.client_ip(request)
 
 
 def _summary_row(r) -> dict:
@@ -98,37 +111,48 @@ LEFT JOIN users rv ON rv.id = a.reviewed_by
 # ---------- auth ----------
 
 @router.post("/auth/register", status_code=201)
-def register(req: RegisterRequest):
+def register(req: RegisterRequest, request: Request):
     if req.role == "doctor":
         code = os.environ.get("DOCTOR_INVITE_CODE", "")
         if not code or not hmac.compare_digest((req.invite_code or "").encode(), code.encode()):
+            audit.record("doctor_invite_refused", target=req.email, ip=_ip(request))
             raise HTTPException(status_code=403, detail="Doctor registration needs a valid invite code.")
+    password_hash = security.hash_password(req.password)
     try:
         with db.connect() as conn:
             cur = conn.execute(
                 "INSERT INTO users (email, name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-                (req.email, req.name, req.role, security.hash_password(req.password), now_iso()),
+                (req.email, req.name, req.role, password_hash, now_iso()),
             )
             row = conn.execute("SELECT id, email, name, role, created_at FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
-    return _token_response(dict(row))
+    audit.record("register", row["id"], f"{req.role}:{req.email}", _ip(request))
+    return _token_response(dict(row), password_hash)
 
 
 @router.post("/auth/login")
-def login(req: LoginRequest):
-    email = req.email.strip().lower()
-    if security.is_locked(email):
+def login(req: LoginRequest, request: Request):
+    email, ip = req.email.strip().lower()[:254], _ip(request)
+    if security.is_locked(email, ip):
+        audit.record("login_locked", target=email, ip=ip)
         raise HTTPException(status_code=429, detail="Too many failed attempts. Try again in 15 minutes.")
     with db.connect() as conn:
         row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
     if row is None:
         security.burn_password_check(req.password)
     if row is None or not security.verify_password(req.password, row["password_hash"]):
-        security.register_failure(email)
+        security.register_failure(email, ip)
+        audit.record("login_failed", row["id"] if row else None, email, ip)
         raise HTTPException(status_code=401, detail="Incorrect email or password.")
-    security.clear_failures(email)
-    return _token_response(dict(row))
+    security.clear_failures(email, ip)
+    password_hash = row["password_hash"]
+    if security.needs_rehash(password_hash):  # quietly move old hashes to the current, costlier parameters
+        password_hash = security.hash_password(req.password)
+        with db.connect() as conn:
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, row["id"]))
+    audit.record("login", row["id"], email, ip)
+    return _token_response(dict(row), password_hash)
 
 
 @router.get("/auth/me")
@@ -136,21 +160,32 @@ def me(user: dict = Depends(current_user)):
     return _public(user)
 
 
-@router.post("/auth/password", status_code=204)
-def change_password(req: PasswordChange, user: dict = Depends(current_user)):
+@router.post("/auth/password")
+def change_password(req: PasswordChange, request: Request, user: dict = Depends(current_user)):
+    """Change the password. Every other session is signed out; the response carries a fresh token for this one."""
+    problem = security.password_problem(req.new_password, user["email"], user["name"])
+    if problem:
+        raise HTTPException(status_code=422, detail=problem)
     with db.connect() as conn:
         row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
         if not security.verify_password(req.old_password, row["password_hash"]):
+            audit.record("password_change_refused", user["id"], ip=_ip(request))
             raise HTTPException(status_code=400, detail="Your current password is incorrect.")
-        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (security.hash_password(req.new_password), user["id"]))
-    return Response(status_code=204)
+        new_hash = security.hash_password(req.new_password)
+        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user["id"]))
+    audit.record("password_changed", user["id"], ip=_ip(request))
+    return _token_response(user, new_hash)
 
 
 @router.delete("/auth/me", status_code=204)
-def delete_account(user: dict = Depends(current_user)):
+def delete_account(request: Request, user: dict = Depends(current_user)):
+    from ..common import UPLOAD_DIR  # imported here: common imports this package
+
     with db.connect() as conn:
         conn.execute("DELETE FROM analyses WHERE user_id = ?", (user["id"],))
         conn.execute("DELETE FROM users WHERE id = ?", (user["id"],))
+    forget_user_uploads(user["id"], UPLOAD_DIR)
+    audit.record("account_deleted", user["id"], ip=_ip(request))
     return Response(status_code=204)
 
 
@@ -205,7 +240,8 @@ def delete_history_item(analysis_id: int, user: dict = Depends(current_user)):
 # ---------- doctor dashboard ----------
 
 @router.get("/doctor/patients")
-def doctor_patients(q: Optional[str] = Query(None, max_length=80), doctor: dict = Depends(require_doctor)):
+def doctor_patients(request: Request, q: Optional[str] = Query(None, max_length=80), doctor: dict = Depends(require_doctor)):
+    audit.record("doctor_list", doctor["id"], "patients", _ip(request))
     sql = ("SELECT u.id, u.name, u.email, u.created_at, COUNT(a.id) AS analyses, MAX(a.created_at) AS last_activity, "
            "SUM(CASE WHEN a.id IS NOT NULL AND a.reviewed_at IS NULL THEN 1 ELSE 0 END) AS awaiting_review "
            "FROM users u LEFT JOIN analyses a ON a.user_id = u.id WHERE u.role = 'patient'")
@@ -221,13 +257,14 @@ def doctor_patients(q: Optional[str] = Query(None, max_length=80), doctor: dict 
 
 
 @router.get("/doctor/analyses")
-def doctor_analyses(patient_id: Optional[int] = None, task: Optional[str] = Query(None, max_length=60),
+def doctor_analyses(request: Request, patient_id: Optional[int] = None, task: Optional[str] = Query(None, max_length=60),
                     reviewed: Optional[bool] = None, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
                     doctor: dict = Depends(require_doctor)):
+    audit.record("doctor_list", doctor["id"], f"patient:{patient_id}" if patient_id is not None else "analyses", _ip(request))
     clause, args = _doctor_filters(patient_id, task, reviewed)
     with db.connect() as conn:
         total = conn.execute("SELECT COUNT(*) FROM analyses a JOIN users p ON p.id = a.user_id" + clause, args).fetchone()[0]
-        rows = conn.execute(_DETAIL_SQL + clause + " ORDER BY a.id DESC LIMIT ? OFFSET ?", args + [limit, offset]).fetchall()
+        rows = conn.execute(_DETAIL_SQL + clause + " ORDER BY a.id DESC LIMIT ? OFFSET ?", args + [limit, offset]).fetchall()  # nosec B608 - fixed fragments, values are bound
     items = [{**_summary_row(r), "patient": {"id": r["patient_id"], "name": r["patient_name"], "email": r["patient_email"]}} for r in rows]
     return {"items": items, "total": total}
 
@@ -256,8 +293,9 @@ def _doctor_filters(patient_id, task, reviewed):
 
 
 @router.get("/doctor/analyses/export.csv")
-def doctor_export(patient_id: Optional[int] = None, task: Optional[str] = Query(None, max_length=60),
+def doctor_export(request: Request, patient_id: Optional[int] = None, task: Optional[str] = Query(None, max_length=60),
                   reviewed: Optional[bool] = None, doctor: dict = Depends(require_doctor)):
+    audit.record("doctor_export", doctor["id"], f"patient:{patient_id}" if patient_id is not None else "analyses", _ip(request))
     clause, args = _doctor_filters(patient_id, task, reviewed)
     with db.connect() as conn:
         rows = conn.execute(_DETAIL_SQL + clause + " ORDER BY a.id DESC LIMIT ?", args + [exports.MAX_EXPORT_ROWS]).fetchall()
@@ -265,7 +303,8 @@ def doctor_export(patient_id: Optional[int] = None, task: Optional[str] = Query(
 
 
 @router.get("/doctor/patients/{patient_id}/series")
-def doctor_patient_series(patient_id: int, task: str = Query(..., max_length=60), doctor: dict = Depends(require_doctor)):
+def doctor_patient_series(request: Request, patient_id: int, task: str = Query(..., max_length=60), doctor: dict = Depends(require_doctor)):
+    audit.record("doctor_view", doctor["id"], f"patient:{patient_id}", _ip(request))
     with db.connect() as conn:
         patient = conn.execute("SELECT id FROM users WHERE id = ? AND role = 'patient'", (patient_id,)).fetchone()
     if patient is None:
@@ -274,12 +313,14 @@ def doctor_patient_series(patient_id: int, task: str = Query(..., max_length=60)
 
 
 @router.get("/doctor/analyses/{analysis_id}")
-def doctor_analysis(analysis_id: int, doctor: dict = Depends(require_doctor)):
+def doctor_analysis(request: Request, analysis_id: int, doctor: dict = Depends(require_doctor)):
+    audit.record("doctor_view", doctor["id"], f"analysis:{analysis_id}", _ip(request))
     return _doctor_detail(analysis_id)
 
 
 @router.post("/doctor/analyses/{analysis_id}/review")
-def review_analysis(analysis_id: int, req: ReviewRequest, doctor: dict = Depends(require_doctor)):
+def review_analysis(request: Request, analysis_id: int, req: ReviewRequest, doctor: dict = Depends(require_doctor)):
+    audit.record("doctor_review", doctor["id"], f"analysis:{analysis_id}", _ip(request))
     _doctor_detail(analysis_id)  # 404 if missing
     with db.connect() as conn:
         conn.execute("UPDATE analyses SET doctor_note = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?",
