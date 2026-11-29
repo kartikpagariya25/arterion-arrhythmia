@@ -13,7 +13,7 @@ SAMPLES_DIR = os.path.join(os.path.dirname(__file__), "samples")
 
 
 class PredictRequest(BaseModel):
-    file_url: str
+    file_url: str = Field(max_length=2048)
     sampling_rate: int = Field(360, ge=50, le=2000, description="Hz of the uploaded signal (MIT-BIH is 360)")
 
 

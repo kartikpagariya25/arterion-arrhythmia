@@ -52,8 +52,14 @@ def load_model():
     return _session
 
 
+MAX_SIGNAL_BYTES = 20 * 1024 * 1024
+MAX_SAMPLES = 2_500_000  # about two hours at 360 Hz
+
+
 def parse_signal(raw: bytes) -> np.ndarray:
     """Read one ECG lead from CSV/plain text: optional header row, optional time/index column."""
+    if len(raw) > MAX_SIGNAL_BYTES or raw.count(b"\n") > MAX_SAMPLES + 1:
+        raise InvalidInput(f"The recording is too long: at most {MAX_SAMPLES:,} samples are accepted.")
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:

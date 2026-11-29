@@ -2,12 +2,11 @@ import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
 from . import ops
 from .accounts import audit, db as accounts_db, security
 from .accounts.router import router as accounts_router
-from .common import UPLOAD_DIR, InvalidInput, invalid_input_handler, router as uploads_router
+from .common import UPLOAD_DIR, InvalidInput, SafeStaticFiles, invalid_input_handler, router as uploads_router
 from .arrhythmia.router import router as task_router
 
 security.validate_config()
@@ -22,7 +21,7 @@ audit.purge(int(os.environ.get("AUDIT_RETENTION_DAYS", "365") or 365))
 app.include_router(accounts_router)
 app.include_router(uploads_router)
 app.include_router(task_router)
-app.mount("/static_uploads", StaticFiles(directory=UPLOAD_DIR), name="static_uploads")
+app.mount("/static_uploads", SafeStaticFiles(directory=UPLOAD_DIR), name="static_uploads")
 
 
 @app.get("/health")
