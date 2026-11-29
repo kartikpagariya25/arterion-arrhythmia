@@ -263,7 +263,7 @@ def doctor_analyses(request: Request, patient_id: Optional[int] = None, task: Op
     audit.record("doctor_list", doctor["id"], f"patient:{patient_id}" if patient_id is not None else "analyses", _ip(request))
     clause, args = _doctor_filters(patient_id, task, reviewed)
     with db.connect() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM analyses a JOIN users p ON p.id = a.user_id" + clause, args).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM analyses a JOIN users p ON p.id = a.user_id" + clause, args).fetchone()[0]  # nosec B608 - fixed fragments, values are bound
         rows = conn.execute(_DETAIL_SQL + clause + " ORDER BY a.id DESC LIMIT ? OFFSET ?", args + [limit, offset]).fetchall()  # nosec B608 - fixed fragments, values are bound
     items = [{**_summary_row(r), "patient": {"id": r["patient_id"], "name": r["patient_name"], "email": r["patient_email"]}} for r in rows]
     return {"items": items, "total": total}

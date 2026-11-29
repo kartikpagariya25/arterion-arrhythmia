@@ -1,7 +1,7 @@
 services:
   backend:
     build: ./backend
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]  # loopback only; put a TLS reverse proxy in front to expose it
     environment:
       - DATA_DIR=/data
       - UPLOAD_DIR=/data/uploads
@@ -10,13 +10,18 @@ services:
       - REQUIRE_AUTH=${REQUIRE_AUTH:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-}
       - UPLOAD_TTL_HOURS=${UPLOAD_TTL_HOURS:-}
+      - TRUST_PROXY=${TRUST_PROXY:-}
+      - ALLOW_REMOTE_URLS=${ALLOW_REMOTE_URLS:-}
+      - DISABLE_DOCS=${DISABLE_DOCS:-}
     volumes:
       - ./backend/app/arrhythmia/weights:/srv/app/arrhythmia/weights:ro
       - data:/data
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
   frontend:
     build: ./frontend
-    ports: ["8080:80"]
+    ports: ["127.0.0.1:8080:80"]
     depends_on:
       backend:
         condition: service_healthy
