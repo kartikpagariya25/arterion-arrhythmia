@@ -1,4 +1,4 @@
-"""Operations layer: security headers, request ids, CORS configuration, readiness and upload retention."""
+"""Operations layer: security headers, request ids, rate limits, request size limits, CORS, readiness and upload retention."""
 import logging
 import os
 import re
@@ -9,7 +9,7 @@ import uuid
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import common
+from . import common, ratelimit
 from .accounts import db
 
 VERSION = "1.2.0"
@@ -36,24 +36,99 @@ def upload_ttl_hours() -> float:
         return 0.0
 
 
+# ---------- request size limit ----------
+
+MAX_JSON_BYTES = 1024 * 1024
+_NO_STORE_PREFIXES = ("/auth", "/history", "/doctor")
+
+
+class BodyLimit:
+    """Cuts off oversized request bodies while they arrive, whether or not the client declares a length."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        limit = (common.MAX_UPLOAD_BYTES + MAX_JSON_BYTES) if scope["path"] == "/uploads" else MAX_JSON_BYTES
+        declared = next((v for k, v in scope["headers"] if k == b"content-length"), b"")
+        if declared.isdigit() and int(declared) > limit:
+            return await self._reject(send)
+        state = {"received": 0, "rejected": False, "started": False}
+
+        async def limited_receive():
+            message = await receive()
+            if message["type"] == "http.request":
+                state["received"] += len(message.get("body", b""))
+                if state["received"] > limit and not state["rejected"]:
+                    state["rejected"] = True
+                    await self._reject(send)
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def guarded_send(message):
+            if state["rejected"]:
+                return
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, guarded_send)
+        except Exception:
+            if not state["rejected"]:
+                raise
+
+    @staticmethod
+    async def _reject(send):
+        body = b'{"detail":"The request is larger than this service accepts."}'
+        await send({"type": "http.response.start", "status": 413,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+                                (b"x-content-type-options", b"nosniff")]})
+        await send({"type": "http.response.body", "body": body})
+
+
 # ---------- middleware ----------
+
+def docs_urls() -> dict:
+    """Keyword arguments for FastAPI that hide the interactive API docs when DISABLE_DOCS is set."""
+    if os.environ.get("DISABLE_DOCS", "").lower() in ("1", "true", "yes"):
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {}
+
+
+def _is_https(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    return ratelimit.trust_proxy() and request.headers.get("x-forwarded-proto", "").lower() == "https"
+
 
 def install(app: FastAPI) -> None:
     @app.middleware("http")
-    async def _headers(request: Request, call_next):
+    async def _guard(request: Request, call_next):
         rid = request.headers.get("x-request-id", "")
         if not _SAFE_ID.match(rid):
             rid = uuid.uuid4().hex[:16]
         started = time.perf_counter()
-        response = await call_next(request)
+        bucket = ratelimit.bucket_for(request.method, request.url.path) if ratelimit.enabled() else None
+        wait = ratelimit.hit(ratelimit.client_ip(request), bucket) if bucket else None
+        if wait:
+            response = JSONResponse({"detail": "Too many requests. Please slow down and try again shortly."},
+                                    status_code=429, headers={"Retry-After": str(wait)})
+        else:
+            response = await call_next(request)
         response.headers["X-Request-Id"] = rid
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         response.headers["X-Process-Time-Ms"] = f"{(time.perf_counter() - started) * 1000:.1f}"
+        if request.method != "GET" or request.url.path.startswith(_NO_STORE_PREFIXES):
+            response.headers["Cache-Control"] = "no-store"  # accounts, history and results are private
+        if _is_https(request):
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         return response
 
+    app.add_middleware(BodyLimit)
     app.include_router(router)
 
 
