@@ -1,5 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
+  // escape anything from the server before it goes into markup
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const API = window.API_BASE.replace(/\/$/, "");
   const COLORS = { N: "#16a34a", S: "#d97706", V: "#e11d48", F: "#0ea5e9", Q: "#64748b" };
   const CLASS_NAMES = { N: "Normal", S: "Supraventricular", V: "Ventricular", F: "Fusion", Q: "Unclassifiable" };
@@ -82,14 +84,14 @@
     const counts = $("counts"); counts.innerHTML = "";
     ["N", "S", "V", "F", "Q"].forEach((c) => {
       const d = document.createElement("div"); d.style.setProperty("--c", COLORS[c]);
-      d.innerHTML = `<b>${(r.beat_summary || {})[c] ?? 0}</b><small>${c}</small>`; counts.appendChild(d);
+      d.innerHTML = `<b>${esc((r.beat_summary || {})[c] ?? 0)}</b><small>${esc(c)}</small>`; counts.appendChild(d);
     });
 
     const al = $("alerts"); al.innerHTML = "";
     if (!(r.rhythm_alerts || []).length) al.innerHTML = '<li class="muted">No rhythm alerts</li>';
     (r.rhythm_alerts || []).forEach((a) => {
       const li = document.createElement("li"); li.className = a.severity;
-      li.innerHTML = `<span>${a.type}</span><span>${a.start.toFixed(1)} to ${a.end.toFixed(1)} s</span>`; al.appendChild(li);
+      li.innerHTML = `<span>${esc(a.type)}</span><span>${a.start.toFixed(1)} to ${a.end.toFixed(1)} s</span>`; al.appendChild(li);
     });
 
     const bl = $("beats"); bl.innerHTML = "";
@@ -97,7 +99,7 @@
     if (!r.flagged_beats.length) bl.innerHTML = '<li class="muted">No abnormal beats</li>';
     r.flagged_beats.forEach((b) => {
       const li = document.createElement("li"); li.style.setProperty("--c", COLORS[b.class]);
-      li.innerHTML = `<span>${b.class} ${CLASS_NAMES[b.class]}</span><span>${b.time_sec.toFixed(2)} s, ${(b.confidence * 100).toFixed(0)}%</span>`;
+      li.innerHTML = `<span>${esc(b.class)} ${esc(CLASS_NAMES[b.class])}</span><span>${b.time_sec.toFixed(2)} s, ${(b.confidence * 100).toFixed(0)}%</span>`;
       li.addEventListener("click", () => jumpTo(b.time_sec)); bl.appendChild(li);
     });
 
