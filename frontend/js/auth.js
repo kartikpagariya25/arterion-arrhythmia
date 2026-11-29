@@ -226,8 +226,8 @@
     var tabReg = h("button", { type: "button", role: "tab", "aria-selected": "false" }, "Create account");
     var nameF = field("acc-name", "Full name", "text", { autocomplete: "name", maxlength: "80" });
     var emailF = field("acc-email", "Email", "email", { autocomplete: "email" });
-    var passF = field("acc-pass", "Password", "password", { autocomplete: "current-password", minlength: "8", maxlength: "128" });
-    var hint = h("p", { class: "acc-hint" }, "At least 8 characters.");
+    var passF = field("acc-pass", "Password", "password", { autocomplete: "current-password", maxlength: "128" });
+    var hint = h("p", { class: "acc-hint" }, "At least 10 characters. Avoid common passwords and your own email or name.");
     var roleP = h("button", { type: "button", role: "radio", "aria-checked": "true", "data-role": "patient" }, "Patient");
     var roleD = h("button", { type: "button", role: "radio", "aria-checked": "false", "data-role": "doctor" }, "Doctor");
     var roleBox = h("div", { class: "acc-roles", role: "radiogroup", "aria-label": "Account type" }, roleP, roleD);
@@ -267,6 +267,7 @@
       var email = form.querySelector("#acc-email").value.trim();
       var password = form.querySelector("#acc-pass").value;
       if (!email || !password) { showError("Enter your email and password."); return; }
+      if (mode === "register" && password.length < 10) { showError("Use at least 10 characters for your password."); return; }
       var body = { email: email, password: password };
       if (mode === "register") {
         body.name = form.querySelector("#acc-name").value.trim();
@@ -327,6 +328,7 @@
     get token() { return state.token; },
     api: call,
     download: download,
+    adopt: function (resp) { state.token = resp.access_token; state.user = resp.user; persist(); },  // new token after a password change, without redrawing the page
     open: openModal,
     signOut: function () { signOut(false); },
     onChange: function (fn) { listeners.push(fn); fn(state.user); },

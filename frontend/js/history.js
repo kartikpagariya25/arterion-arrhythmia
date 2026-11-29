@@ -288,22 +288,26 @@
 
     var out1 = h("div", {});
     var old = h("input", { type: "password", id: "pw-old", autocomplete: "current-password", required: true });
-    var nw = h("input", { type: "password", id: "pw-new", autocomplete: "new-password", minlength: "8", required: true });
+    var nw = h("input", { type: "password", id: "pw-new", autocomplete: "new-password", minlength: "10", required: true });
     var f1 = h("form", { novalidate: true },
       h("label", { class: "acc-field", for: "pw-old" }, h("span", {}, "Current password"), old),
-      h("label", { class: "acc-field", for: "pw-new" }, h("span", {}, "New password (8+ characters)"), nw),
+      h("label", { class: "acc-field", for: "pw-new" }, h("span", {}, "New password (10+ characters)"), nw),
       h("button", { type: "submit", class: "acc-primary" }, "Change password"), out1);
     f1.addEventListener("submit", function (ev) {
       ev.preventDefault(); clear(out1);
       A.api("POST", "/auth/password", { old_password: old.value, new_password: nw.value })
-        .then(function () { old.value = ""; nw.value = ""; out1.appendChild(msg("Password changed.", "ok")); })
+        .then(function (res) {
+          if (res && res.access_token) A.adopt(res);  // every other session was signed out; keep this one
+          old.value = ""; nw.value = "";
+          out1.appendChild(msg("Password changed. Your other sessions were signed out.", "ok"));
+        })
         .catch(function (e) { out1.appendChild(msg(e.message, "err")); });
     });
     host.appendChild(h("div", { class: "acc-section" }, h("h2", {}, "Change password"), f1));
 
     var out2 = h("div", {});
     host.appendChild(h("div", { class: "acc-section" }, h("h2", {}, "Delete account"),
-      h("p", { class: "acc-msg" }, "This permanently removes your account and every saved analysis. Uploaded files already on the server are not linked to you afterwards."),
+      h("p", { class: "acc-msg" }, "This permanently removes your account, every saved analysis and the files you uploaded while signed in."),
       h("button", { type: "button", class: "acc-btn danger", onclick: function () {
         if (!window.confirm("Delete your account and all saved analyses? This cannot be undone.")) return;
         A.api("DELETE", "/auth/me").then(function () {
