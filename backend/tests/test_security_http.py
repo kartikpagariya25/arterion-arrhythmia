@@ -94,3 +94,16 @@ def test_api_docs_can_be_switched_off(monkeypatch):
     assert ops.docs_urls() == {}
     monkeypatch.setenv("DISABLE_DOCS", "1")
     assert ops.docs_urls() == {"docs_url": None, "redoc_url": None, "openapi_url": None}
+
+
+def test_validation_errors_never_echo_what_was_submitted():
+    r = client.post("/auth/register", json={"email": "a@example.com", "password": "password1234", "name": "A"})
+    assert r.status_code == 422
+    assert "password1234" not in r.text and "input" not in r.json()["detail"][0]
+    assert r.json()["detail"][0]["msg"] and r.json()["detail"][0]["loc"]
+
+
+def test_validation_errors_keep_their_shape_for_the_site():
+    r = client.post("/auth/login", json={"email": "a@example.com"})
+    assert r.status_code == 422
+    assert [sorted(e) for e in r.json()["detail"]] == [["loc", "msg", "type"]]

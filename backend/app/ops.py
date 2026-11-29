@@ -7,6 +7,7 @@ import time
 import uuid
 
 from fastapi import APIRouter, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import common, ratelimit
@@ -127,6 +128,13 @@ def install(app: FastAPI) -> None:
         if _is_https(request):
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         return response
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation(request: Request, exc: RequestValidationError):
+        # FastAPI's default answer repeats the submitted values, passwords included, which then end up in logs
+        errors = [{"loc": list(e.get("loc", [])), "msg": str(e.get("msg", "Invalid value")), "type": str(e.get("type", "value_error"))}
+                  for e in exc.errors()]
+        return JSONResponse({"detail": errors}, status_code=422)
 
     app.add_middleware(BodyLimit)
     app.include_router(router)
